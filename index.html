@@ -1,0 +1,596 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Photo Motion (MVP)</title>
+  <style>
+    :root{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;color:#111}
+    body{margin:12px;background:#f7f8fb}
+    h1{font-size:18px;margin:6px 0}
+    .panel{background:#fff;padding:12px;border-radius:10px;margin:10px 0;box-shadow:0 6px 18px rgba(20,20,50,0.05)}
+    .controls .row{display:flex;gap:8px;margin-top:8px}
+    .row-3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+    label{font-size:12px;color:#444;display:block;margin-bottom:6px}
+    select,input[type="range"],input[type="number"]{width:100%}
+    button{padding:8px 10px;border-radius:8px;border:none;background:#eee}
+    button.primary{background:#007bff;color:#fff}
+    .stage{margin-top:10px;display:flex;gap:10px;flex-direction:column;align-items:center}
+    canvas{background:#ddd;border-radius:8px;max-width:100%;height:auto}
+    .hint{font-size:12px;color:#666;margin-top:8px}
+    .notice{font-size:12px;color:#a33;margin-top:8px}
+    .top-row{display:flex;gap:8px;align-items:center}
+    .hidden{display:none}
+    footer{font-size:12px;color:#666;margin-top:10px;text-align:center}
+    @media (max-width:600px){.row-3{grid-template-columns:1fr;}}
+  </style>
+</head>
+<body>
+  <h1>Photo Motion (MVP)</h1>
+
+  <section class="panel">
+    <h2>1) Photo</h2>
+    <div class="top-row">
+      <input id="file" type="file" accept="image/*" />
+      <button id="detectBtn" disabled>Detect Pose</button>
+      <button id="resetBtn">Reset</button>
+    </div>
+    <div class="hint">Tip: Use a clear, front-facing person photo for best results. Processing is on-device.</div>
+  </section>
+
+  <section class="panel">
+    <h2>2) Select body part & create movable layer</h2>
+    <div class="controls">
+      <div class="row-3">
+        <div>
+          <label for="part">Body part</label>
+          <select id="part">
+            <option value="rightArm">Right Arm</option>
+            <option value="leftArm">Left Arm</option>
+            <option value="rightLeg">Right Leg</option>
+            <option value="leftLeg">Left Leg</option>
+            <option value="head">Head</option>
+          </select>
+        </div>
+        <div>
+          <label for="thickness">Mask thickness <span id="thkVal">22</span> px</label>
+          <input id="thickness" type="range" min="10" max="120" value="22" />
+        </div>
+        <div>
+          <label for="feather">Feather (soft edges) <span id="fthVal">8</span> px</label>
+          <input id="feather" type="range" min="0" max="40" value="8" />
+        </div>
+      </div>
+
+      <div class="row">
+        <button id="makeLayer" class="primary" disabled>Create Movable Layer</button>
+        <button id="toggleMask" disabled>Show/Hide Mask</button>
+      </div>
+
+      <div class="hint">We auto-build a limb mask from pose keypoints and clean the background using inpainting so it doesn’t smear.</div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>3) Animate</h2>
+    <div class="controls">
+      <div class="row-3">
+        <div>
+          <label>Rotation (°)</label>
+          <input id="angle" type="range" min="-80" max="80" value="0" />
+        </div>
+        <div>
+          <label>Move X (px)</label>
+          <input id="offsetX" type="range" min="-150" max="150" value="0" />
+        </div>
+        <div>
+          <label>Move Y (px)</label>
+          <input id="offsetY" type="range" min="-150" max="150" value="0" />
+        </div>
+      </div>
+
+      <div class="row">
+        <button id="kf0">Set Start Keyframe</button>
+        <button id="kf1">Set End Keyframe</button>
+      </div>
+
+      <div class="row-3">
+        <div>
+          <label for="duration">Duration (s)</label>
+          <input id="duration" type="number" min="0.5" step="0.1" value="2" />
+        </div>
+        <div>
+          <label>Playback</label>
+          <button id="preview">Preview</button>
+        </div>
+        <div>
+          <label>Export</label>
+          <button id="export" class="primary">Export WebM</button>
+        </div>
+      </div>
+
+      <div class="hint">Set just two keyframes (start & end). We’ll tween between them and record to WebM using MediaRecorder.</div>
+    </div>
+
+    <div class="notice">iPhone Safari may not play WebM. Use any converter later (WebM → MP4) or open on Chrome/Android.</div>
+  </section>
+
+  <section class="panel">
+    <h2>Stage</h2>
+    <div class="stage">
+      <div class="stack" id="stack" style="display:none;position:relative">
+        <!-- background image (inpainted) -->
+        <canvas id="bg"></canvas>
+        <!-- mask (semi-transparent visual) -->
+        <canvas id="mask" style="opacity:.45; position:absolute; left:0; top:0; display:none"></canvas>
+        <!-- extracted part -->
+        <canvas id="partCanvas" style="position:absolute; left:0; top:0"></canvas>
+      </div>
+
+      <!-- final composite drawn during preview/export -->
+      <canvas id="screen" style="display:none"></canvas>
+    </div>
+
+    <div class="notice">All processing is local. OpenCV.js (~7MB) loads once when you create a movable layer.</div>
+  </section>
+
+  <footer>Built for mobile. Single-file. No server needed.</footer>
+
+  <!-- libs via CDN (no server) -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.21.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgl@3.21.0/dist/tf-backend-webgl.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@0.0.7/dist/pose-detection.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/gsap.min.js"></script>
+  <!-- OpenCV.js (big) -->
+  <script async src="https://docs.opencv.org/4.x/opencv.js"></script>
+
+  <script>
+  // --------- Globals & UI refs ---------
+  const fileInput = document.getElementById('file');
+  const detectBtn = document.getElementById('detectBtn');
+  const resetBtn = document.getElementById('resetBtn');
+  const makeLayerBtn = document.getElementById('makeLayer');
+  const toggleMaskBtn = document.getElementById('toggleMask');
+  const partSel = document.getElementById('part');
+  const thickness = document.getElementById('thickness');
+  const feather = document.getElementById('feather');
+  const thkVal = document.getElementById('thkVal');
+  const fthVal = document.getElementById('fthVal');
+
+  const angleSlider = document.getElementById('angle');
+  const offsetX = document.getElementById('offsetX');
+  const offsetY = document.getElementById('offsetY');
+  const kf0Btn = document.getElementById('kf0');
+  const kf1Btn = document.getElementById('kf1');
+  const previewBtn = document.getElementById('preview');
+  const exportBtn = document.getElementById('export');
+  const durationInput = document.getElementById('duration');
+
+  const bgCanvas = document.getElementById('bg');
+  const maskCanvas = document.getElementById('mask');
+  const partCanvas = document.getElementById('partCanvas');
+  const screenCanvas = document.getElementById('screen');
+  const stackDiv = document.getElementById('stack');
+
+  const bgCtx = bgCanvas.getContext('2d');
+  const maskCtx = maskCanvas.getContext('2d');
+  const partCtx = partCanvas.getContext('2d');
+  const screenCtx = screenCanvas.getContext('2d');
+
+  let img = new Image();
+  let detector = null;
+  let pose = null;
+  let opencvReady = false;
+  let modelReady = false;
+  let imgWidth = 0, imgHeight = 0;
+
+  // keypoint index map (COCO)
+  const KP = {nose:0, left_eye:1, right_eye:2, left_ear:3, right_ear:4,
+              left_shoulder:5,right_shoulder:6,left_elbow:7,right_elbow:8,
+              left_wrist:9,right_wrist:10,left_hip:11,right_hip:12,
+              left_knee:13,right_knee:14,left_ankle:15,right_ankle:16};
+
+  // keyframes
+  let startKF = null, endKF = null;
+
+  // small helper
+  function $(id){return document.getElementById(id)}
+  function lerp(a,b,t){return a + (b-a)*t}
+
+  // update slider text
+  thickness.addEventListener('input', ()=> thkVal.textContent = thickness.value);
+  feather.addEventListener('input', ()=> fthVal.textContent = feather.value);
+
+  // --------- File load & image setup -----------
+  fileInput.addEventListener('change', async (e)=>{
+    const f = e.target.files[0];
+    if(!f) return;
+    const url = URL.createObjectURL(f);
+    img = new Image();
+    img.onload = ()=> {
+      // auto-scale large images for performance (max 1024)
+      const maxDim = 1024;
+      let w = img.width, h = img.height;
+      if(Math.max(w,h) > maxDim){
+        const scale = maxDim / Math.max(w,h);
+        w = Math.round(w * scale);
+        h = Math.round(h * scale);
+      }
+      imgWidth = w; imgHeight = h;
+      [bgCanvas, maskCanvas, partCanvas, screenCanvas].forEach(c=>{
+        c.width = imgWidth; c.height = imgHeight;
+        c.style.width = imgWidth + 'px';
+      });
+      // draw image to bg
+      bgCtx.clearRect(0,0,imgWidth,imgHeight);
+      bgCtx.drawImage(img, 0, 0, imgWidth, imgHeight);
+      // clear overlays
+      maskCtx.clearRect(0,0,imgWidth,imgHeight);
+      partCtx.clearRect(0,0,imgWidth,imgHeight);
+      screenCtx.clearRect(0,0,imgWidth,imgHeight);
+
+      stackDiv.style.display = 'block';
+      screenCanvas.style.display = 'block';
+      detectBtn.disabled = false;
+      makeLayerBtn.disabled = true;
+      toggleMaskBtn.disabled = true;
+      window.scrollTo(0,document.body.scrollHeight);
+    };
+    img.src = url;
+  });
+
+  resetBtn.addEventListener('click', ()=>{
+    location.reload();
+  });
+
+  // --------- Load MoveNet detector (on first detect) -----------
+  async function ensureModel(){
+    if(detector) return;
+    // set backend
+    await tf.setBackend('webgl');
+    // create detector
+    const model = poseDetection.SupportedModels.MoveNet;
+    detector = await poseDetection.createDetector(model, {modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING});
+    modelReady = true;
+    console.log('MoveNet loaded');
+  }
+
+  detectBtn.addEventListener('click', async ()=>{
+    if(!img.src) return alert('Please upload an image first');
+    detectBtn.disabled = true;
+    detectBtn.textContent = 'Detecting...';
+    try{
+      await ensureModel();
+      // estimate pose on the displayed image (scaled)
+      const poses = await detector.estimatePoses(img, {flipHorizontal:false});
+      if(poses && poses.length>0){
+        pose = poses[0];
+        drawKeypointsPreview();
+        makeLayerBtn.disabled = false;
+        toggleMaskBtn.disabled = false;
+        alert('Pose detected. Now choose part and click "Create Movable Layer"');
+      } else {
+        alert('No pose detected. Try a clearer, front-facing image.');
+      }
+    }catch(err){
+      console.error(err);
+      alert('Pose detection error: '+err.message);
+    } finally {
+      detectBtn.disabled = false;
+      detectBtn.textContent = 'Detect Pose';
+    }
+  });
+
+  function drawKeypointsPreview(){
+    // draw small overlay of keypoints into maskCanvas for visual feedback
+    maskCtx.clearRect(0,0,imgWidth,imgHeight);
+    maskCtx.fillStyle = 'rgba(255,0,0,0.85)';
+    maskCtx.strokeStyle = 'rgba(255,0,0,0.9)';
+    maskCtx.lineWidth = 2;
+    if(!pose || !pose.keypoints) return;
+    for(const kp of pose.keypoints){
+      if(kp.score && kp.score < 0.2) continue;
+      maskCtx.beginPath();
+      maskCtx.arc(kp.x, kp.y, 4, 0, Math.PI*2);
+      maskCtx.fill();
+    }
+    // keep mask hidden by default
+    maskCanvas.style.display = 'none';
+  }
+
+  // wait for OpenCV to load
+  function ensureOpenCV(){
+    return new Promise((resolve)=>{
+      if(typeof cv !== 'undefined' && cv && cv.imread){
+        opencvReady = true;
+        resolve();
+      } else {
+        // wait until cv['onRuntimeInitialized'] fires
+        let waited = 0;
+        const iv = setInterval(()=>{
+          if(typeof cv !== 'undefined' && cv && cv.imread){
+            clearInterval(iv);
+            opencvReady = true;
+            resolve();
+          }
+          waited += 200;
+          // after a while still continue; user will be informed
+          if(waited > 20000){ clearInterval(iv); opencvReady = false; resolve(); }
+        },200);
+      }
+    })
+  }
+
+  // --------- Build mask + create movable layer + inpaint background -----------
+  makeLayerBtn.addEventListener('click', async ()=>{
+    if(!pose) return alert('Detect pose first');
+    makeLayerBtn.disabled = true;
+    makeLayerBtn.textContent = 'Preparing...';
+    await ensureOpenCV();
+    try{
+      buildMaskForSelectedPart();
+      // create isolated part layer
+      createPartLayerFromMask();
+      // inpaint background using OpenCV (so background fills the removed limb)
+      if(opencvReady){
+        inpaintBackground();
+      } else {
+        console.warn('OpenCV not ready — background will not be inpainted (hole remains).');
+      }
+      alert('Movable layer ready — use sliders to set animation and export.');
+    }catch(err){
+      console.error(err);
+      alert('Error creating layer: '+err);
+    } finally {
+      makeLayerBtn.disabled = false;
+      makeLayerBtn.textContent = 'Create Movable Layer';
+      toggleMaskBtn.disabled = false;
+    }
+  });
+
+  function pt(k){ return {x: Math.round(k.x), y: Math.round(k.y)} }
+  function getKPbyName(name){
+    if(!pose || !pose.keypoints) return null;
+    // some models use .name, some only array; use index map
+    if(KP[name] == null) return null;
+    const k = pose.keypoints[ KP[name] ];
+    if(!k || !k.x) return null;
+    return k;
+  }
+
+  function buildMaskForSelectedPart(){
+    const p = partSel.value;
+    // clear mask
+    maskCtx.clearRect(0,0,imgWidth,imgHeight);
+    maskCtx.globalCompositeOperation = 'source-over';
+    maskCtx.fillStyle = 'white';
+    maskCtx.strokeStyle = 'white';
+    maskCtx.lineWidth = Number(thickness.value);
+    maskCtx.lineCap = 'round';
+    maskCtx.lineJoin = 'round';
+
+    let points = [];
+    if(p === 'rightArm'){
+      const a = getKPbyName('right_shoulder'), b = getKPbyName('right_elbow'), c = getKPbyName('right_wrist');
+      if(a && b && c) points = [pt(a), pt(b), pt(c)];
+    } else if(p === 'leftArm'){
+      const a = getKPbyName('left_shoulder'), b = getKPbyName('left_elbow'), c = getKPbyName('left_wrist');
+      if(a && b && c) points = [pt(a), pt(b), pt(c)];
+    } else if(p === 'rightLeg'){
+      const a = getKPbyName('right_hip'), b = getKPbyName('right_knee'), c = getKPbyName('right_ankle');
+      if(a && b && c) points = [pt(a), pt(b), pt(c)];
+    } else if(p === 'leftLeg'){
+      const a = getKPbyName('left_hip'), b = getKPbyName('left_knee'), c = getKPbyName('left_ankle');
+      if(a && b && c) points = [pt(a), pt(b), pt(c)];
+    } else if(p === 'head'){
+      const n = getKPbyName('nose'), le = getKPbyName('left_eye'), re = getKPbyName('right_eye'),
+            lear = getKPbyName('left_ear'), rear = getKPbyName('right_ear');
+      // approximate head circle center
+      const center = n ? pt(n) : (le?pt(le):(re?pt(re):null));
+      if(center){
+        const r = 60; // radius fallback
+        maskCtx.beginPath();
+        maskCtx.arc(center.x, center.y, Number(thickness.value) + r/2, 0, Math.PI*2);
+        maskCtx.fill();
+      }
+    }
+
+    if(points.length >= 2){
+      maskCtx.beginPath();
+      maskCtx.moveTo(points[0].x, points[0].y);
+      for(let i=1;i<points.length;i++) maskCtx.lineTo(points[i].x, points[i].y);
+      maskCtx.stroke();
+      // draw joint circles so mask is continuous
+      for(const q of points){
+        maskCtx.beginPath();
+        maskCtx.arc(q.x, q.y, Math.max(6, Number(thickness.value)/1.5), 0, Math.PI*2);
+        maskCtx.fill();
+      }
+    }
+
+    // feather: apply canvas blur if requested (visual only) — we will also blur in OpenCV for inpaint mask
+    if(Number(feather.value) > 0){
+      // create temp canvas to blur visually
+      const tmp = document.createElement('canvas');
+      tmp.width = imgWidth; tmp.height = imgHeight;
+      const tctx = tmp.getContext('2d');
+      tctx.clearRect(0,0,imgWidth,imgHeight);
+      tctx.globalAlpha = 1;
+      tctx.drawImage(maskCanvas,0,0);
+      // use CSS filter by drawing back
+      maskCtx.clearRect(0,0,imgWidth,imgHeight);
+      maskCtx.filter = `blur(${feather.value}px)`;
+      maskCtx.drawImage(tmp,0,0);
+      maskCtx.filter = 'none';
+    }
+  }
+
+  function createPartLayerFromMask(){
+    // Draw original image into part canvas, then keep only mask area
+    partCtx.clearRect(0,0,imgWidth,imgHeight);
+    partCtx.drawImage(img,0,0,imgWidth,imgHeight);
+    // destination-in keeps only where mask is opaque
+    partCtx.globalCompositeOperation = 'destination-in';
+    partCtx.drawImage(maskCanvas,0,0);
+    partCtx.globalCompositeOperation = 'source-over';
+  }
+
+  function inpaintBackground(){
+    try{
+      // read src and mask into OpenCV mats
+      const src = cv.imread(bgCanvas);
+      let maskMat = cv.imread(maskCanvas);
+      // mask: convert to gray + threshold
+      cv.cvtColor(maskMat, maskMat, cv.COLOR_RGBA2GRAY, 0);
+      if(Number(feather.value) > 0){
+        const k = Math.max(1, Math.round(feather.value/2)*2+1); // odd kernel
+        cv.GaussianBlur(maskMat, maskMat, new cv.Size(k,k), 0, 0, cv.BORDER_DEFAULT);
+      }
+      cv.threshold(maskMat, maskMat, 10, 255, cv.THRESH_BINARY);
+      let dst = new cv.Mat();
+      // perform inpainting (Telea method)
+      cv.inpaint(src, maskMat, dst, 3, cv.INPAINT_TELEA);
+      // show dst back to bgCanvas
+      cv.imshow(bgCanvas, dst);
+      // cleanup
+      src.delete(); maskMat.delete(); dst.delete();
+      console.log('Inpaint done');
+    }catch(e){
+      console.error('inpaint failed', e);
+      alert('Inpaint failed: '+e);
+    }
+  }
+
+  // toggle mask visibility
+  toggleMaskBtn.addEventListener('click', ()=>{
+    if(maskCanvas.style.display === 'none') maskCanvas.style.display = 'block';
+    else maskCanvas.style.display = 'none';
+  });
+
+  // ---------- Animation preview & export ----------
+  let animRAF = null;
+  function getPivotForPart(){
+    const p = partSel.value;
+    let pivotKP = null;
+    if(p === 'rightArm') pivotKP = getKPbyName('right_elbow') || getKPbyName('right_shoulder');
+    if(p === 'leftArm') pivotKP = getKPbyName('left_elbow') || getKPbyName('left_shoulder');
+    if(p === 'rightLeg') pivotKP = getKPbyName('right_knee') || getKPbyName('right_hip');
+    if(p === 'leftLeg') pivotKP = getKPbyName('left_knee') || getKPbyName('left_hip');
+    if(p === 'head') pivotKP = getKPbyName('nose') || getKPbyName('left_eye');
+    if(!pivotKP) return {x: imgWidth/2, y: imgHeight/2};
+    return {x: pivotKP.x, y: pivotKP.y};
+  }
+
+  function drawComposite(angle, xoff, yoff){
+    // draw bg
+    screenCtx.clearRect(0,0,screenCanvas.width, screenCanvas.height);
+    screenCtx.drawImage(bgCanvas, 0, 0);
+    const pivot = getPivotForPart();
+    // draw the part rotated around pivot
+    screenCtx.save();
+    // translate to pivot + offset
+    screenCtx.translate(pivot.x + xoff, pivot.y + yoff);
+    screenCtx.rotate(angle * Math.PI / 180);
+    // draw the part canvas shifted so pivot aligns
+    screenCtx.drawImage(partCanvas, -pivot.x, -pivot.y);
+    screenCtx.restore();
+  }
+
+  function playAnimation(durationSec, onFrameProgress=null, done=null){
+    if(!startKF || !endKF) return alert('Please set both Start and End keyframes.');
+    const t0 = performance.now();
+    const dur = Math.max(0.2, Number(durationSec) || 2) * 1000;
+    cancelAnimationFrame(animRAF);
+    return new Promise(resolve=>{
+      function step(now){
+        const elapsed = now - t0;
+        let t = Math.min(1, elapsed / dur);
+        // ease in-out
+        const tt = t<0.5 ? 2*t*t : -1 + (4 - 2*t)*t;
+        const a = lerp(Number(startKF.angle), Number(endKF.angle), tt);
+        const x = lerp(Number(startKF.offsetX), Number(endKF.offsetX), tt);
+        const y = lerp(Number(startKF.offsetY), Number(endKF.offsetY), tt);
+        drawComposite(a, x, y);
+        if(onFrameProgress) onFrameProgress(t);
+        if(t < 1){
+          animRAF = requestAnimationFrame(step);
+        } else {
+          if(done) done();
+          resolve();
+        }
+      }
+      animRAF = requestAnimationFrame(step);
+    });
+  }
+
+  // set keyframes
+  kf0Btn.addEventListener('click', ()=> {
+    startKF = { angle: angleSlider.value, offsetX: offsetX.value, offsetY: offsetY.value };
+    kf0Btn.textContent = 'Start Keyframe Set';
+    setTimeout(()=> kf0Btn.textContent = 'Set Start Keyframe', 1400);
+  });
+  kf1Btn.addEventListener('click', ()=> {
+    endKF = { angle: angleSlider.value, offsetX: offsetX.value, offsetY: offsetY.value };
+    kf1Btn.textContent = 'End Keyframe Set';
+    setTimeout(()=> kf1Btn.textContent = 'Set End Keyframe', 1400);
+  });
+
+  // preview
+  previewBtn.addEventListener('click', async ()=>{
+    previewBtn.disabled = true;
+    const dur = Number(durationInput.value) || 2;
+    try{
+      await playAnimation(dur);
+    }catch(e){ console.error(e) }
+    previewBtn.disabled = false;
+  });
+
+  // export WebM
+  exportBtn.addEventListener('click', async ()=>{
+    if(!startKF || !endKF) return alert('Set start and end keyframes first.');
+    exportBtn.disabled = true;
+    exportBtn.textContent = 'Exporting...';
+    const dur = Number(durationInput.value) || 2;
+    // prepare recorder
+    const fps = 30;
+    // ensure screen canvas matches bg size
+    screenCanvas.width = imgWidth; screenCanvas.height = imgHeight;
+    const stream = screenCanvas.captureStream(fps);
+    let mime = 'video/webm';
+    if(MediaRecorder.isTypeSupported('video/webm;codecs=vp9')) mime = 'video/webm;codecs=vp9';
+    else if(MediaRecorder.isTypeSupported('video/webm;codecs=vp8')) mime = 'video/webm;codecs=vp8';
+    const rec = new MediaRecorder(stream, {mimeType: mime});
+    const chunks = [];
+    rec.ondataavailable = e => { if(e.data && e.data.size) chunks.push(e.data); };
+    rec.onstop = ()=> {
+      const blob = new Blob(chunks, {type:mime});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'photo-motion.webm';
+      a.click();
+      URL.revokeObjectURL(url);
+      exportBtn.disabled = false;
+      exportBtn.textContent = 'Export WebM';
+    };
+    rec.start();
+    // play animation once and stop recorder when done
+    await playAnimation(dur, null, ()=> {
+      setTimeout(()=> rec.stop(), 120); // small delay to ensure last frame captured
+    });
+  });
+
+  // draw initial blank screen so preview looks ok
+  function initBlankScreen(){
+    screenCanvas.width = imgWidth || 512;
+    screenCanvas.height = imgHeight || 512;
+    screenCtx.clearRect(0,0,screenCanvas.width,screenCanvas.height);
+    if(imgWidth && imgHeight) screenCtx.drawImage(bgCanvas,0,0);
+  }
+
+  // initialize small blank
+  initBlankScreen();
+
+  </script>
+</body>
+</html>
